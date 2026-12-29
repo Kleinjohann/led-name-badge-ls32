@@ -207,6 +207,10 @@ plays a doom game video.
 
 ![LED Mini Board](photos/doom.gif)
 
+    python ./led-badge-11x44.py --heat "Hello World"
+
+overlays the scrolling text with wisps of hot air diffusing upwards. See [Hot air overlay](#hot-air-overlay).
+
     python ./led-badge-11x44.py --list-names
 
 prints the list of builtin icon names, including :happy: :happy2: :heart: :HEART: :heart2: :HEART2: :fablab: :bicycle: :
@@ -233,7 +237,7 @@ prints some condensed help:
 <pre>
 usage: lednamebadge.py [-h] [-t TYPE] [-H HID] [-M METHOD] [-D DEVICE_ID]
                        [-s SPEED] [-B BRIGHTNESS] [-m MODE] [-b BLINK]
-                       [-a ANTS] [-l]
+                       [-a ANTS] [--heat] [--heat-density PERCENT] [-l]
                        MESSAGE [MESSAGE ...]
 
 Upload messages or graphics to a 11x44 led badge via USB HID.
@@ -261,7 +265,7 @@ options:
                         one of 'auto', 'list' or whatever list is printing.
   -s SPEED, --speed SPEED
                         Scroll speed (Range 1..8). Up to 8 comma-separated
-                        values.
+                        values. Default is 4, or 8 with --heat.
   -B BRIGHTNESS, --brightness BRIGHTNESS
                         Brightness for the display in percent: 25, 50, 75, or
                         100.
@@ -274,6 +278,11 @@ options:
                         values.
   -a ANTS, --ants ANTS  1: animated border, 0: normal. Up to 8 comma-separated
                         values.
+  --heat                Overlay the messages with hot air diffusing upwards.
+                        Works with the modes 0, 1 and 4.
+  --heat-density PERCENT
+                        Average percentage of pixels covered by the hot air
+                        (up to 20, default 4). Lower is better readable.
   -l, --list-names      list named icons to be embedded in messages and exit.
 
 Example combining image and text:
@@ -304,6 +313,18 @@ write method. Also, they can change between computer startups or reconnects.
 
 See the gfx/starfield folder for examples. An animation of N frames is provided as an image N*48 pixels wide,
 for both 48 and 44 pixel wide devices.
+
+### Hot air overlay
+
+With `--heat`, hot air rises from the bottom and diffuses on its way up, while the text scrolls independently. The hot
+air inverts the pixels it covers, so it is visible in front of the text, too.
+
+- `--heat-density PERCENT` sets the average percentage of covered pixels (up to 20, default 4). Lower is better readable.
+- It works with the modes 0 (scroll left), 1 (scroll right) and 4 (still, centered) and applies to all messages.
+- The device itself can only move text and hot air together. So, both are rendered into an animation (mode 5), and `-s`
+  sets its frame rate. The default is 8 (ca. 15 fps) here.
+- All messages share the 123 frames (112 for 12x48) fitting into the device. Longer texts are therefore moved by 2 to 4
+  pixels per frame. The limit for a single scrolling message is about 55 characters of the builtin font (50 for 12x48).
 
 ## Usage as module
 

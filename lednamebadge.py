@@ -88,7 +88,9 @@
 
 
 import argparse
+import math
 import os
+import random
 import re
 import sys
 import time
@@ -456,6 +458,147 @@ class SimpleTextAndIcons:
         if os.path.exists(arg):
             return SimpleTextAndIcons.bitmap_img(arg)
         return self.bitmap_text(arg)
+
+
+class HeatOverlay:
+    """Overlays messages with wisps of hot air, which rise from the bottom and diffuse on their way up.
+
+    The device can only move a bitmap as a whole, so the wisps would scroll along with the text. Therefore, the
+    movement of the text and of the hot air is rendered here into frames for the animation mode (5) of the device.
+    The number of frames is limited by the memory of the device. Long texts are scrolled by more than one pixel per
+    frame to make them fit.
+    """
+    FRAME_COLS = 6  # byte-columns per animation frame, also for 44 pixel wide devices
+    FRAME_WIDTH = 8 * FRAME_COLS
+    STILL_FRAMES = 60
+    MAX_STEP = 4  # pixels per frame, the text is hard to read if it jumps farther
+    MODE_LEFT, MODE_RIGHT, MODE_STILL, MODE_ANIMATION = 0, 1, 4, 5
+
+    @staticmethod
+    def animate(bitmaps, modes, height=11, display_width=44, density=4, seed=1):
+        """Returns a list with one animation per given bitmap, in the same (buffer, length_in_byte_columns) format.
+        They have to be shown with mode 5.
+            * bitmaps: list of tuples like returned by SimpleTextAndIcons.bitmap()
+            * modes: the wanted movement of each text: 0 (scroll left), 1 (scroll right) or 4 (still, centered).
+              If there are fewer modes than bitmaps, the last one is repeated.
+            * height: number of rows (bytes per byte-column) in the bitmaps, 11 or 12
+            * display_width: visible pixel columns, 44 or 48
+            * density: average percentage of pixels covered by hot air, > 0 and <= 20
+            * seed: another number gives another random pattern
+        """
+        if not 0 < density <= 20:
+            raise ValueError("The heat density must be greater than 0 and at most 20 percent: %s" % (density,))
+        modes = (list(modes) + [modes[-1]] * len(bitmaps))[:len(bitmaps)]
+        for mode in modes:
+            if mode not in (HeatOverlay.MODE_LEFT, HeatOverlay.MODE_RIGHT, HeatOverlay.MODE_STILL):
+                raise ValueError("The heat overlay supports the modes 0, 1 and 4 only, not %s." % (mode,))
+
+        texts = [HeatOverlay._to_rows(buf, cols, height) for buf, cols in bitmaps]
+        for i, mode in enumerate(modes):
+            if mode == HeatOverlay.MODE_STILL:
+                texts[i] = HeatOverlay._center(texts[i], display_width)
+
+        animations = []
+        for i, (step, frames) in enumerate(HeatOverlay._plan_frames(texts, modes, height)):
+            heat = HeatOverlay._heat_pixels(frames, height, density, random.Random(seed + i))
+            buf = array('B')
+            for frame in range(frames):
+                if modes[i] == HeatOverlay.MODE_STILL:
+                    offset = 0
+                elif modes[i] == HeatOverlay.MODE_LEFT:
+                    offset = frame * step - HeatOverlay.FRAME_WIDTH
+                else:
+                    offset = len(texts[i][0]) - frame * step
+                buf.extend(HeatOverlay._render_frame(texts[i], offset, heat[frame]))
+            animations.append((buf, frames * HeatOverlay.FRAME_COLS))
+        return animations
+
+    @staticmethod
+    def _to_rows(buf, cols, height):
+        """Converts bitmap data to a list of pixel rows."""
+        return [[(buf[col * height + row] >> (7 - bit)) & 1 for col in range(cols) for bit in range(8)]
+                for row in range(height)]
+
+    @staticmethod
+    def _center(rows, display_width):
+        """Returns rows of the width of one frame, with the lit part of the text centered in the visible area."""
+        lit = [x for row in rows for x, pixel in enumerate(row) if pixel] or [0]
+        left, width = min(lit), max(lit) + 1 - min(lit)
+        if width > display_width:
+            raise ValueError("A still text (mode 4) can be at most %d pixels wide, not %d. Please use mode 0 or 1."
+                             % (display_width, width))
+        before = (display_width - width) // 2
+        after = HeatOverlay.FRAME_WIDTH - before - width
+        return [[0] * before + row[left:left + width] + [0] * after for row in rows]
+
+    @staticmethod
+    def _plan_frames(texts, modes, height):
+        """Returns (pixels per frame, number of frames) for each text, so that all of them fit into the device."""
+        max_frames = (8192 - 64) // (height * HeatOverlay.FRAME_COLS)
+        steps = [0 if mode == HeatOverlay.MODE_STILL else 1 for mode in modes]
+        while True:
+            # A scrolling text has moved completely through the display before it starts again.
+            frames = [-(-(len(text[0]) + HeatOverlay.FRAME_WIDTH) // step) if step else HeatOverlay.STILL_FRAMES
+                      for text, step in zip(texts, steps)]
+            if sum(frames) <= max_frames:
+                return list(zip(steps, frames))
+            candidates = [i for i, step in enumerate(steps) if 0 < step < HeatOverlay.MAX_STEP]
+            if not candidates:
+                raise ValueError("The text is too long for the heat overlay: %d animation frames needed, %d possible."
+                                 % (sum(frames), max_frames))
+            # Keep all texts as smooth as possible: speed up a slow one, preferably the longest.
+            steps[min(candidates, key=lambda i: (steps[i], -frames[i]))] += 1
+
+    @staticmethod
+    def _heat_pixels(frames, height, density, rnd):
+        """Returns a set of (x, y) for each frame. The pattern repeats seamlessly after the last frame."""
+        heat = [set() for _ in range(frames)]
+        wanted = density / 100.0 * frames * height * HeatOverlay.FRAME_WIDTH
+        origins = []
+        while sum(len(pixels) for pixels in heat) < wanted:
+            # Of some random origins take the one farthest from all others, this avoids distracting clusters.
+            def distance(origin):
+                return min([HeatOverlay._loop_distance(origin[0], o[0], HeatOverlay.FRAME_WIDTH) ** 2 +
+                            HeatOverlay._loop_distance(origin[1] / 2.0, o[1] / 2.0, frames / 2.0) ** 2
+                            for o in origins] or [0])
+            origin = max([(rnd.uniform(0, HeatOverlay.FRAME_WIDTH), rnd.uniform(0, frames)) for _ in range(12)],
+                         key=distance)
+            origins.append(origin)
+            HeatOverlay._add_wisp(heat, origin[0], int(origin[1]), height, rnd)
+        return heat
+
+    @staticmethod
+    def _loop_distance(a, b, size):
+        return min(abs(a - b), size - abs(a - b))
+
+    @staticmethod
+    def _add_wisp(heat, x, start, height, rnd):
+        """Adds one wisp: a short wavy line, which sways wider, gets shorter and finally vanishes while rising."""
+        speed = rnd.uniform(0.4, 0.6)  # pixels per frame
+        phase = rnd.uniform(0, 2 * math.pi)
+        drift = rnd.uniform(-0.15, 0.15)
+        top = height * rnd.uniform(0.6, 1.2)  # not every wisp gets through to the upper border
+        for age in range(int(top / speed) + 1):
+            head = age * speed
+            length = 1 + int(round(3 * (1 - head / top)))
+            for h in range(max(int(head) - length + 1, 0), min(int(head) + 1, height)):
+                sway = (0.5 + 1.5 * h / height) * math.sin(2 * math.pi * h / 7.0 + phase)
+                pixel_x = int(round(x + sway + drift * h)) % HeatOverlay.FRAME_WIDTH
+                heat[(start + age) % len(heat)].add((pixel_x, height - 1 - h))
+
+    @staticmethod
+    def _render_frame(text, offset, heat):
+        """Returns the bitmap data of one frame, with the text column number offset at the left border.
+        The hot air inverts the text, so it is visible on lit pixels, too.
+        """
+        height = len(text)
+        width = len(text[0])
+        frame = [[row[offset + x] if 0 <= offset + x < width else 0 for x in range(HeatOverlay.FRAME_WIDTH)]
+                 for row in text]
+        for x, y in heat:
+            frame[y][x] ^= 1
+        return [sum(frame[y][8 * col + bit] << (7 - bit) for bit in range(8))
+                for col in range(HeatOverlay.FRAME_COLS) for y in range(height)]
 
 
 class WriteMethod:
@@ -1070,7 +1213,8 @@ def main():
                         '--device-id',
                         default='auto',
                         help="Force using the given device id, if ambiguous. Use one of 'auto', 'list' or whatever list is printing.")
-    parser.add_argument('-s', '--speed', default='4', help="Scroll speed (Range 1..8). Up to 8 comma-separated values.")
+    parser.add_argument('-s', '--speed', default=None,
+                        help="Scroll speed (Range 1..8). Up to 8 comma-separated values. Default is 4, or 8 with --heat.")
     parser.add_argument('-B', '--brightness', default='100',
                         help="Brightness for the display in percent: 25, 50, 75, or 100.")
     parser.add_argument('-m', '--mode', default='0',
@@ -1084,6 +1228,10 @@ def main():
                         help=argparse.SUPPRESS)  # "Load bitmap images. Use ^A, ^B, ^C, ... in text messages to make them visible. Deprecated, embed within ':' instead")
     parser.add_argument('-f', '--font', default='default', help="Path to TTF file of the font to be used for text messages")
     parser.add_argument('-F', '--fontsize', default=11, help="Fontsize to use for custom fonts")
+    parser.add_argument('--heat', action='store_true',
+                        help="Overlay the messages with hot air diffusing upwards. Works with the modes 0, 1 and 4.")
+    parser.add_argument('--heat-density', type=float, default=4, metavar='PERCENT',
+                        help="Average percentage of pixels covered by the hot air (up to 20, default 4). Lower is better readable.")
     parser.add_argument('-l',
                         '--list-names',
                         action='version',
@@ -1128,7 +1276,8 @@ def main():
         print(
             "\nWARNING:\n Your preloaded images are not used.\n Try without '-p' or embed the control character '^A' in your message.\n")
 
-    if '12' in args.type or '12' in sys.argv[0]:
+    is_12x48 = '12' in args.type or '12' in sys.argv[0]
+    if is_12x48:
         print("Type: 12x48")
         for msg_bitmap in msg_bitmaps:
             # trivial hack to support 12x48 badges:
@@ -1138,9 +1287,16 @@ def main():
     else:
         print("Type: 11x44")
 
-    lengths = [b[1] for b in msg_bitmaps]
-    speeds = split_to_ints(args.speed)
+    speeds = split_to_ints(args.speed or ('8' if args.heat else '4'))
     modes = split_to_ints(args.mode)
+    if args.heat:
+        height, display_width = (12, 48) if is_12x48 else (11, 44)
+        try:
+            msg_bitmaps = HeatOverlay.animate(msg_bitmaps, modes, height, display_width, args.heat_density)
+        except ValueError as e:
+            sys.exit(str(e))
+        modes = [HeatOverlay.MODE_ANIMATION]
+    lengths = [b[1] for b in msg_bitmaps]
     blinks = split_to_ints(args.blink)
     ants = split_to_ints(args.ants)
     brightness = int(args.brightness)
